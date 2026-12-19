@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+rationconnect.sqlite3
+rationconnect.sqlite3-shm
+rationconnect.sqlite3-wal
+.pytest_cache/
+node_modules/
+
+.env
+.env.*
+!.env.example

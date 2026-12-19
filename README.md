@@ -94,4 +94,3 @@ docs/IMPLEMENTATION.md Data model, permissions and source decisions
 ## Not included
 
 No external identity, government, email, SMS, WhatsApp, IVR, live GPS or map integration is configured. Password reset/OTP routes remain informational because no verified contact or delivery provider is configured. Database backups, managed hosting, audit retention policy, schema migrations and independent security review are needed before production use.
-
