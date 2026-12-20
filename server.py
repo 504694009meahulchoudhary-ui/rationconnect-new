@@ -2,9 +2,11 @@
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
-import argparse, json, math, os, secrets, threading, time, uuid, re, getpass
+import argparse, hashlib, json, math, os, secrets, smtplib, ssl, threading, time, uuid, re, getpass
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
+from urllib.parse import quote
 import jwt
 import psycopg
 from psycopg.rows import dict_row
@@ -23,6 +25,7 @@ ROLES = {"beneficiary":"Asha Devi", "dealer":"Ramesh Kumar", "warehouse":"Meera 
 ROLE_SET = set(ROLES)
 PASSWORDS = PasswordHasher()
 LOGIN_ATTEMPTS = {}
+RECOVERY_ATTEMPTS = {}
 
 def load_env_file():
     env_file=ROOT/'.env'
@@ -31,6 +34,24 @@ def load_env_file():
             line=line.strip()
             if line and not line.startswith('#') and '=' in line:
                 key,value=line.split('=',1); os.environ.setdefault(key.strip(),value.strip().strip('"').strip("'"))
+
+def smtp_is_configured():
+    return all(os.environ.get(k) for k in ('SMTP_HOST','SMTP_FROM'))
+
+def send_password_reset_email(email,reset_url):
+    host=os.environ['SMTP_HOST']; port=int(os.environ.get('SMTP_PORT','587'))
+    message=EmailMessage()
+    message['Subject']='Reset your Ration Connect password'
+    message['From']=os.environ['SMTP_FROM']; message['To']=email
+    message.set_content(f"We received a request to reset your Ration Connect password.\n\nOpen this one-time link within 30 minutes:\n{reset_url}\n\nIf you did not request this, you can ignore this email.")
+    use_ssl=os.environ.get('SMTP_USE_SSL','false').lower()=='true'
+    client_class=smtplib.SMTP_SSL if use_ssl else smtplib.SMTP
+    with client_class(host,port,timeout=12) as client:
+        if not use_ssl:
+            client.ehlo(); client.starttls(context=ssl.create_default_context()); client.ehlo()
+        username=os.environ.get('SMTP_USERNAME',''); password=os.environ.get('SMTP_PASSWORD','')
+        if username: client.login(username,password)
+        client.send_message(message)
 
 class PGConnection:
     """Keep the existing compact SQL API while using PostgreSQL placeholders."""
@@ -52,6 +73,8 @@ def init_db():
         CREATE TABLE IF NOT EXISTS users (id UUID PRIMARY KEY, email TEXT UNIQUE NOT NULL, name TEXT NOT NULL, password_hash TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('beneficiary','dealer','warehouse','transporter','admin','grievance')), active BOOLEAN NOT NULL DEFAULT TRUE, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
         CREATE TABLE IF NOT EXISTS auth_sessions (id UUID PRIMARY KEY, user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires_at TIMESTAMPTZ NOT NULL, revoked BOOLEAN NOT NULL DEFAULT FALSE, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
         CREATE INDEX IF NOT EXISTS idx_auth_sessions_user ON auth_sessions(user_id, expires_at);
+        CREATE TABLE IF NOT EXISTS password_reset_tokens (id UUID PRIMARY KEY, user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE, token_hash TEXT UNIQUE NOT NULL, expires_at TIMESTAMPTZ NOT NULL, used_at TIMESTAMPTZ, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
+        CREATE INDEX IF NOT EXISTS idx_password_reset_user ON password_reset_tokens(user_id, expires_at);
         CREATE TABLE IF NOT EXISTS inventory (commodity TEXT PRIMARY KEY, opening DOUBLE PRECISION NOT NULL, received DOUBLE PRECISION NOT NULL DEFAULT 0, distributed DOUBLE PRECISION NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS warehouse_inventory (commodity TEXT PRIMARY KEY, quantity DOUBLE PRECISION NOT NULL CHECK(quantity>=0));
         CREATE TABLE IF NOT EXISTS consignments (id TEXT PRIMARY KEY, source TEXT, destination TEXT, commodity TEXT, dispatched DOUBLE PRECISION, received DOUBLE PRECISION DEFAULT 0, stage TEXT, delay INTEGER DEFAULT 0, updated TEXT);
@@ -159,7 +182,7 @@ class Handler(SimpleHTTPRequestHandler):
     def do_POST(self):
         path=urlparse(self.path).path; data=self.body()
         if data is None:return
-        if path in ('/api/auth/login','/api/auth/register','/api/auth/logout') and self.headers.get('Origin'):
+        if path in ('/api/auth/login','/api/auth/register','/api/auth/logout','/api/auth/forgot-password','/api/auth/reset-password') and self.headers.get('Origin'):
             if urlparse(self.headers['Origin']).netloc != self.headers.get('Host'):
                 self.send_json(403,{'error':'Request origin is not allowed.'}); return
         if path=='/api/auth/login':
@@ -179,14 +202,60 @@ class Handler(SimpleHTTPRequestHandler):
             cookie=f"rc_access={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={JWT_LIFETIME*60}"+('; Secure' if COOKIE_SECURE else '')
             self.send_json(200,{'ok':True,'role':user['role'],'name':user['name'],'email':user['email']},{'Set-Cookie':cookie}); return
         if path=='/api/auth/register':
-            email=str(data.get('email','')).strip().lower()[:254]; name=str(data.get('name','')).strip()[:120]; password=str(data.get('password',''))
-            if not re.fullmatch(r'[^@\s]+@[^@\s]+\.[^@\s]+',email) or len(name)<2 or len(password)<12 or len(password)>1024:
-                self.send_json(400,{'error':'Enter a valid email and name. Passwords must contain at least 12 characters.'}); return
+            email=str(data.get('email','')).strip().lower()[:254]; name=str(data.get('name','')).strip()[:120]; password=str(data.get('password','')); confirmation=str(data.get('confirm_password',''))
+            if not re.fullmatch(r'[^@\s]+@[^@\s]+\.[^@\s]+',email) or len(name)<2:
+                self.send_json(400,{'error':'Enter your name and a valid email address.'}); return
+            if password!=confirmation:
+                self.send_json(400,{'error':'The passwords do not match.'}); return
+            if len(password)<12 or len(password.encode('utf-8'))>1024:
+                self.send_json(400,{'error':'Use a password between 12 and 1024 bytes.'}); return
             uid=uuid.uuid4()
             try:
                 with connect() as c: c.execute("INSERT INTO users(id,email,name,password_hash,role) VALUES (?,?,?,?,'beneficiary')",(uid,email,name,PASSWORDS.hash(password)))
             except psycopg.errors.UniqueViolation: self.send_json(409,{'error':'An account with that email already exists.'}); return
             self.send_json(201,{'ok':True,'message':'Account created. Sign in to continue.'}); return
+        if path=='/api/auth/forgot-password':
+            app_env=os.environ.get('APP_ENV','production').lower()
+            expose_local_link=app_env=='development' and os.environ.get('EXPOSE_RESET_LINK','false').lower()=='true'
+            if app_env=='production' and not smtp_is_configured():
+                self.send_json(503,{'error':'Password recovery is not configured yet. Please contact the service administrator.'}); return
+            ip=self.client_address[0]; now=time.time(); attempts=[t for t in RECOVERY_ATTEMPTS.get(ip,[]) if now-t<900]
+            if len(attempts)>=6: self.send_json(429,{'error':'Too many recovery requests. Please try again in 15 minutes.'}); return
+            attempts.append(now); RECOVERY_ATTEMPTS[ip]=attempts
+            email=str(data.get('email','')).strip().lower()[:254]
+            generic={'ok':True,'message':'If an active account exists for that email, recovery instructions will arrive shortly. If nothing arrives, contact the service administrator.'}
+            if not re.fullmatch(r'[^@\s]+@[^@\s]+\.[^@\s]+',email): self.send_json(200,generic); return
+            with connect() as c: user=c.execute('SELECT id FROM users WHERE email=? AND active=TRUE',(email,)).fetchone()
+            if not user: self.send_json(200,generic); return
+            raw_token=secrets.token_urlsafe(32); token_hash=hashlib.sha256(raw_token.encode()).hexdigest(); reset_id=uuid.uuid4()
+            with connect() as c:
+                c.execute('UPDATE password_reset_tokens SET used_at=NOW() WHERE user_id=? AND used_at IS NULL',(user['id'],))
+                c.execute('INSERT INTO password_reset_tokens(id,user_id,token_hash,expires_at) VALUES (?,?,?,NOW()+INTERVAL \'30 minutes\')',(reset_id,user['id'],token_hash))
+            base_url=os.environ.get('APP_BASE_URL','http://127.0.0.1:8000').rstrip('/')
+            reset_url=f"{base_url}/reset-password?token={quote(raw_token,safe='')}"
+            if smtp_is_configured():
+                try: send_password_reset_email(email,reset_url)
+                except Exception as exc:
+                    with connect() as c: c.execute('UPDATE password_reset_tokens SET used_at=NOW() WHERE id=?',(reset_id,))
+                    print(f'Password reset email failed for configured SMTP service: {type(exc).__name__}')
+                    self.send_json(200,generic); return
+            elif expose_local_link: generic['reset_url']=reset_url
+            else:
+                with connect() as c: c.execute('UPDATE password_reset_tokens SET used_at=NOW() WHERE id=?',(reset_id,))
+                self.send_json(503,{'error':'Password recovery is not configured yet. Please contact the service administrator.'}); return
+            self.send_json(200,generic); return
+        if path=='/api/auth/reset-password':
+            token=str(data.get('token','')); password=str(data.get('password','')); confirmation=str(data.get('confirm_password',''))
+            if len(password)<12 or len(password.encode('utf-8'))>1024 or password!=confirmation:
+                self.send_json(400,{'error':'Passwords must match and contain at least 12 characters.'}); return
+            token_hash=hashlib.sha256(token.encode()).hexdigest()
+            with connect() as c:
+                row=c.execute('UPDATE password_reset_tokens SET used_at=NOW() WHERE token_hash=? AND used_at IS NULL AND expires_at>NOW() RETURNING user_id',(token_hash,)).fetchone()
+                if not row: self.send_json(400,{'error':'This reset link is invalid or expired. Request a new link.'}); return
+                c.execute('UPDATE users SET password_hash=? WHERE id=?',(PASSWORDS.hash(password),row['user_id']))
+                c.execute('UPDATE auth_sessions SET revoked=TRUE WHERE user_id=?',(row['user_id'],))
+                c.execute('UPDATE password_reset_tokens SET used_at=NOW() WHERE user_id=? AND used_at IS NULL',(row['user_id'],))
+            self.send_json(200,{'ok':True,'message':'Password updated. Sign in with your new password.'}); return
         if path=='/api/auth/logout':
             user=self.current_user()
             if user:

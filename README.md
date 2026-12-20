@@ -27,9 +27,9 @@ python server.py create-user --role admin --email admin@example.com --name "Netw
 python server.py
 ```
 
-Open http://127.0.0.1:8000. The server listens on localhost by default. Set `COOKIE_SECURE=true` behind HTTPS. The default local HTTP setting is intended only for development.
+Open http://127.0.0.1:8000. The server listens on localhost by default. Set `COOKIE_SECURE=true` behind HTTPS. The default local HTTP setting is intended only for development. For local password recovery only, set `APP_ENV=development` and `EXPOSE_RESET_LINK=true`; the reset link is then shown for testing. Before deployment, set `APP_ENV=production`, `EXPOSE_RESET_LINK=false`, `APP_BASE_URL` to the public HTTPS URL, `COOKIE_SECURE=true`, and configure `SMTP_HOST`, `SMTP_PORT`, `SMTP_FROM`, and SMTP credentials. Production recovery is disabled until SMTP is configured.
 
-Staff accounts are created by an administrator with `python server.py create-user --role dealer|warehouse|transporter|grievance --email ... --name ...`. Public signup can create household (`beneficiary`) accounts only. Users cannot assign themselves staff or administrator access. Sign out invalidates the stored session as well as clearing the cookie.
+Staff accounts are created by an administrator with `python server.py create-user --role dealer|warehouse|transporter|grievance --email ... --name ...`. Public signup can create household (`beneficiary`) accounts only and checks that password confirmation matches. The forgot-password form sends a one-time link through SMTP in production; links expire after 30 minutes and reset all active sessions. Users cannot assign themselves staff or administrator access. Sign out invalidates the stored session as well as clearing the cookie.
 
 ## Authentication and authorization
 
@@ -66,6 +66,8 @@ All consignments, people, shops, routes and quantities are fictional sample data
 | GET | `/api/session` | Public | Current authenticated user summary |
 | POST | `/api/auth/register` | Public | Create beneficiary account only |
 | POST | `/api/auth/login` | Public | Authenticate and issue JWT cookie |
+| POST | `/api/auth/forgot-password` | Public | Request a one-time recovery link |
+| POST | `/api/auth/reset-password` | Public | Consume a recovery token and revoke sessions |
 | POST | `/api/auth/logout` | Signed in | Revoke session and clear cookie |
 | GET | `/api/state` | Signed-in role | Role-filtered operational data |
 | POST | `/api/demo/reset` | Admin | Reset local sample records |
@@ -93,4 +95,4 @@ docs/IMPLEMENTATION.md Data model, permissions and source decisions
 
 ## Not included
 
-No external identity, government, email, SMS, WhatsApp, IVR, live GPS or map integration is configured. Password reset/OTP routes remain informational because no verified contact or delivery provider is configured. Database backups, managed hosting, audit retention policy, schema migrations and independent security review are needed before production use.
+No external identity, government, SMS, WhatsApp, IVR, live GPS or map integration is configured. Password recovery requires SMTP settings in production; phone OTP is not configured. Database backups, managed hosting, audit retention policy, schema migrations and independent security review are needed before production use.
