@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # Implementation reference
 
 ## Scope
@@ -44,3 +45,4 @@ Public registration always writes role `beneficiary`; the role is never read fro
 ## Limits before production
 
 The local product has no managed database, backup or restore process, formal migrations, MFA, external phone verification, government integration, live GPS, or independent penetration and accessibility review. Production password recovery requires a configured SMTP service and public HTTPS base URL. Local-only reset links must be explicitly enabled with `APP_ENV=development` and `EXPOSE_RESET_LINK=true`; keep that flag false in deployment. Use HTTPS and `COOKIE_SECURE=true` in hosted environments. Configure a managed secret store, database backups, monitoring, retention policy and operational account lifecycle before real household data is accepted.
+>>>>>>> origin/main
