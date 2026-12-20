@@ -9,7 +9,7 @@ from urllib.parse import unquote
 
 from fastapi import FastAPI, Request
 from starlette.concurrency import run_in_threadpool
-from starlette.responses import FileResponse, Response
+from starlette.responses import FileResponse, JSONResponse, Response
 
 ROOT = Path(__file__).resolve().parents[1]
 STATIC_DIR = ROOT / "static"
@@ -76,31 +76,53 @@ app = FastAPI(
 
 @app.on_event("startup")
 def initialize_database():
+    """Keep the web app available when deployment secrets need setup."""
+    app.state.api_error = None
     if len(legacy.JWT_SECRET_KEY.encode("utf-8")) < 32:
-        raise RuntimeError(
-            "JWT_SECRET_KEY must contain at least 32 characters."
+        app.state.api_error = (
+            "Set JWT_SECRET_KEY to a unique value of at least 32 characters "
+            "in Vercel Project Settings > Environment Variables."
         )
-
-    if not legacy.DATABASE_URL:
-        raise RuntimeError("DATABASE_URL is not configured.")
-
-    legacy.init_db()
+    elif not legacy.DATABASE_URL:
+        app.state.api_error = (
+            "Set DATABASE_URL to a reachable PostgreSQL database in Vercel "
+            "Project Settings > Environment Variables."
+        )
+    else:
+        try:
+            legacy.init_db()
+        except Exception as exc:
+            # Keep static pages available and return a JSON diagnostic from API
+            # routes. The exception type is useful in Vercel runtime logs while
+            # connection strings and credentials stay out of the response.
+            print(f"Ration Connect database initialization failed: {type(exc).__name__}")
+            app.state.api_error = (
+                "PostgreSQL could not be reached or initialized. Check the "
+                "DATABASE_URL, database network access, and Vercel function logs."
+            )
 
 
 async def dispatch_legacy(request: Request):
+    api_error = getattr(app.state, "api_error", None)
+    if api_error:
+        return JSONResponse({"error": api_error}, status_code=503)
+
     body = await request.body()
 
     bridge = RequestBridge(request, body)
 
-    if request.method == "GET":
-        await run_in_threadpool(legacy.Handler.do_GET, bridge)
-    elif request.method == "POST":
-        await run_in_threadpool(legacy.Handler.do_POST, bridge)
-    else:
-        return Response(
-            content='{"error":"Method not allowed"}',
-            status_code=405,
-            media_type="application/json",
+    try:
+        if request.method == "GET":
+            await run_in_threadpool(legacy.Handler.do_GET, bridge)
+        elif request.method == "POST":
+            await run_in_threadpool(legacy.Handler.do_POST, bridge)
+        else:
+            return JSONResponse({"error": "Method not allowed"}, status_code=405)
+    except Exception as exc:
+        print(f"Ration Connect API request failed: {type(exc).__name__}")
+        return JSONResponse(
+            {"error": "The API could not complete this request. Check the PostgreSQL deployment settings and Vercel function logs."},
+            status_code=503,
         )
 
     return Response(
@@ -148,3 +170,4 @@ async def frontend_routes(path: str):
         return FileResponse(STATIC_DIR / "index.html")
 
     return Response("Not found", status_code=404)
+
