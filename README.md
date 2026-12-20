@@ -27,7 +27,7 @@ Open http://127.0.0.1:8000. The server listens on localhost by default. Set COOK
 
 ## Deploy on Vercel
 
-The Vercel FastAPI entry point is `api/index.py`. Add these environment variables to the Vercel project for **Production**, **Preview**, and **Development** as needed, then redeploy:
+The Vercel FastAPI entry point is the root `app.py`, which exports the ASGI adapter in `api/index.py`. Add these environment variables to the Vercel project for **Production**, **Preview**, and **Development** as needed, then redeploy:
 
 - `DATABASE_URL`: a publicly reachable managed PostgreSQL connection string. Vercel cannot connect to the local database in `compose.yaml` or to `127.0.0.1`.
 - `JWT_SECRET_KEY`: a unique random value with at least 32 characters. Generate one with `python -c "import secrets; print(secrets.token_urlsafe(48))"` and keep it private.
@@ -36,7 +36,7 @@ The Vercel FastAPI entry point is `api/index.py`. Add these environment variable
 - `APP_BASE_URL=https://ration-connect.vercel.app` (use the deployed domain assigned to your project)
 - `SMTP_HOST`, `SMTP_PORT`, `SMTP_FROM`, and, when required by the provider, `SMTP_USERNAME` and `SMTP_PASSWORD` for password recovery.
 
-The website remains available if database settings are missing or the database cannot be reached. API endpoints then return a JSON `503` message that names the configuration to check; Vercel runtime logs include the exception type. PostgreSQL must allow connections from Vercel and use the providerâ€™s required TLS parameters. Redeploy after editing Vercel environment variables so the new function receives them.
+The adapter initializes the required PostgreSQL tables and fictional preview records at startup when the database is empty. The website remains available if database settings are missing or the database cannot be reached. API endpoints then return a JSON `503` message that names the configuration to check; Vercel runtime logs include the exception type. PostgreSQL must allow connections from Vercel and use the providerâ€™s required TLS parameters. Redeploy after editing Vercel environment variables so the new function receives them.
 
 Staff accounts are created by an administrator with python server.py create-user --role dealer|warehouse|transporter|grievance --email ... --name .... Public signup can create household (beneficiary) accounts only and checks that password confirmation matches. The forgot-password form sends a one-time link through SMTP in production; links expire after 30 minutes and reset all active sessions. Users cannot assign themselves staff or administrator access. Sign out invalidates the stored session as well as clearing the cookie.
 Authentication and authorization
