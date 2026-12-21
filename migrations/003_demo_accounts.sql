@@ -1,6 +1,6 @@
 -- Seed the six fictional demo roles used by the Ration Connect preview.
 -- Fixed UUIDs and ON CONFLICT make this safe to apply once or rerun.
--- Passwords are stored only as Argon2id hashes; no plaintext is stored here.
+-- Passwords are stored only as Argon2id hashes, with no plaintext stored here.
 
 INSERT INTO users (id, email, name, password_hash, role, active)
 VALUES
