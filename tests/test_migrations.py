@@ -1,4 +1,5 @@
 import server
+from pathlib import Path
 
 
 class Cursor:
@@ -30,6 +31,14 @@ class MigrationConnection:
         self.statements.append((sql, ()))
 
 
+class StatementRecorder:
+    def __init__(self):
+        self.statements = []
+
+    def execute(self, statement):
+        self.statements.append(statement)
+
+
 def test_migrations_are_ordered_and_recorded_once(tmp_path, monkeypatch):
     migration_dir = tmp_path / "migrations"
     migration_dir.mkdir()
@@ -52,3 +61,13 @@ def test_migrations_are_ordered_and_recorded_once(tmp_path, monkeypatch):
     ]
     assert len(connection.statements) == first_run_count + 3
     assert connection.statements[0][0].startswith("SELECT pg_advisory_xact_lock")
+
+
+def test_demo_account_migration_does_not_split_inside_comment():
+    migration = Path(server.ROOT, "migrations", "003_demo_accounts.sql").read_text(encoding="utf-8")
+    recorder = StatementRecorder()
+
+    server.PGConnection(recorder).executescript(migration)
+
+    assert any(statement.lstrip().startswith("INSERT INTO users") for statement in recorder.statements)
+    assert not any(statement.lstrip().startswith("no plaintext") for statement in recorder.statements)
