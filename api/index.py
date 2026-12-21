@@ -2,8 +2,10 @@
 """Vercel ASGI adapter for the existing Ration Connect backend."""
 
 import io
+import logging
 import os
 import sys
+from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -11,6 +13,7 @@ from fastapi import FastAPI, Request
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import FileResponse, JSONResponse, Response
 
+LOGGER = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parents[1]
 STATIC_DIR = ROOT / "static"
 
@@ -20,10 +23,7 @@ if str(ROOT) not in sys.path:
 
 import server as legacy
 
-# Load local environment variables when running outside Vercel.
-legacy.load_env_file()
-
-# Refresh configuration after loading environment variables.
+# Vercel injects project environment variables into the function process.
 legacy.DATABASE_URL = os.environ.get("DATABASE_URL", "")
 legacy.JWT_SECRET_KEY = os.environ.get("JWT_SECRET_KEY", "")
 legacy.COOKIE_SECURE = (
@@ -67,24 +67,18 @@ class RequestBridge(legacy.Handler):
         pass
 
 
-app = FastAPI(
-    title="Ration Connect API",
-    description="Fictional public distribution information prototype",
-    version="1.0.0",
-)
-
-
-@app.on_event("startup")
-def initialize_database():
+def initialize_database(application):
     """Keep the web app available when deployment secrets need setup."""
-    app.state.api_error = None
+    application.state.api_error = None
     if len(legacy.JWT_SECRET_KEY.encode("utf-8")) < 32:
-        app.state.api_error = (
+        LOGGER.error("Vercel configuration is missing a valid JWT_SECRET_KEY.")
+        application.state.api_error = (
             "Set JWT_SECRET_KEY to a unique value of at least 32 characters "
             "in Vercel Project Settings > Environment Variables."
         )
     elif not legacy.DATABASE_URL:
-        app.state.api_error = (
+        LOGGER.error("Vercel configuration is missing DATABASE_URL.")
+        application.state.api_error = (
             "Set DATABASE_URL to a reachable PostgreSQL database in Vercel "
             "Project Settings > Environment Variables."
         )
@@ -92,20 +86,34 @@ def initialize_database():
         try:
             legacy.init_db()
         except Exception as exc:
-            # Keep static pages available and return a JSON diagnostic from API
-            # routes. The exception type is useful in Vercel runtime logs while
-            # connection strings and credentials stay out of the response.
-            print(f"Ration Connect database initialization failed: {type(exc).__name__}")
-            app.state.api_error = (
+            LOGGER.exception("PostgreSQL initialization failed (%s)", type(exc).__name__)
+            application.state.api_error = (
                 "PostgreSQL could not be reached or initialized. Check the "
                 "DATABASE_URL, database network access, and Vercel function logs."
             )
 
 
+@asynccontextmanager
+async def lifespan(application):
+    await run_in_threadpool(initialize_database, application)
+    yield
+
+
+app = FastAPI(
+    title="Ration Connect API",
+    description="Fictional public distribution information prototype",
+    version="1.0.0",
+    lifespan=lifespan,
+)
+
+
 async def dispatch_legacy(request: Request):
     api_error = getattr(app.state, "api_error", None)
     if api_error:
-        return JSONResponse({"error": api_error}, status_code=503)
+        return JSONResponse(
+            {"error": "The service is temporarily unavailable. Please try again later."},
+            status_code=503,
+        )
 
     body = await request.body()
 
@@ -119,9 +127,9 @@ async def dispatch_legacy(request: Request):
         else:
             return JSONResponse({"error": "Method not allowed"}, status_code=405)
     except Exception as exc:
-        print(f"Ration Connect API request failed: {type(exc).__name__}")
+        LOGGER.exception("Ration Connect API request failed (%s)", type(exc).__name__)
         return JSONResponse(
-            {"error": "The API could not complete this request. Check the PostgreSQL deployment settings and Vercel function logs."},
+            {"error": "The service is temporarily unavailable. Please try again later."},
             status_code=503,
         )
 

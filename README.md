@@ -29,14 +29,16 @@ Open http://127.0.0.1:8000. The server listens on localhost by default. Set COOK
 
 The Vercel FastAPI entry point is the root `app.py`, which exports the ASGI adapter in `api/index.py`. Add these environment variables to the Vercel project for **Production**, **Preview**, and **Development** as needed, then redeploy:
 
-- `DATABASE_URL`: a publicly reachable managed PostgreSQL connection string. Vercel cannot connect to the local database in `compose.yaml` or to `127.0.0.1`.
+- `DATABASE_URL`: the pooled Neon PostgreSQL connection string from Neon's **Connect** dialog (use the endpoint with `-pooler` and TLS enabled). Vercel cannot connect to the local Compose database or `127.0.0.1`.
 - `JWT_SECRET_KEY`: a unique random value with at least 32 characters. Generate one with `python -c "import secrets; print(secrets.token_urlsafe(48))"` and keep it private.
 - `COOKIE_SECURE=true`
 - `APP_ENV=production`
-- `APP_BASE_URL=https://ration-connect.vercel.app` (use the deployed domain assigned to your project)
+- `APP_BASE_URL=https://rationconnect.vercel.app` (use the deployed domain assigned to your project)
 - `SMTP_HOST`, `SMTP_PORT`, `SMTP_FROM`, and, when required by the provider, `SMTP_USERNAME` and `SMTP_PASSWORD` for password recovery.
 
-The adapter initializes the required PostgreSQL tables and fictional preview records at startup when the database is empty. The website remains available if database settings are missing or the database cannot be reached. API endpoints then return a JSON `503` message that names the configuration to check; Vercel runtime logs include the exception type. PostgreSQL must allow connections from Vercel and use the providerâ€™s required TLS parameters. Redeploy after editing Vercel environment variables so the new function receives them.
+Vercel loads the FastAPI app from `app.py`; it does not start the standalone `ThreadingHTTPServer`. The app serves the bundled `static/` frontend, routes `/api/*` to the existing backend, and uses a small per-instance Psycopg pool. It applies numbered SQL migrations under a PostgreSQL advisory lock, then seeds fictional preview records only when absent. Existing records are preserved.
+
+The database user must be allowed to create tables and indexes for first-time setup. Keep the Neon pooled `DATABASE_URL` in Vercel environment variables, with TLS enabled; never commit connection strings. If configuration is missing or PostgreSQL is unreachable, API endpoints return a generic `503` and Vercel runtime logs include the exception details. Redeploy after changing Vercel environment variables.
 
 Staff accounts are created by an administrator with python server.py create-user --role dealer|warehouse|transporter|grievance --email ... --name .... Public signup can create household (beneficiary) accounts only and checks that password confirmation matches. The forgot-password form sends a one-time link through SMTP in production; links expire after 30 minutes and reset all active sessions. Users cannot assign themselves staff or administrator access. Sign out invalidates the stored session as well as clearing the cookie.
 Authentication and authorization
@@ -79,6 +81,9 @@ POST	/api/grievances	Beneficiary	Submit a concern
 POST	/api/grievances/update	Grievance officer	Update a case
 Project files
 server.py             HTTP server, PostgreSQL persistence, JWT auth and role checks
+app.py                Vercel FastAPI entry point
+api/index.py          ASGI adapter for the API and static frontend
+migrations/           Versioned PostgreSQL schema migrations
 static/index.html     Product homepage and persistent site shell
 static/pages.js       Public routes, auth forms, history navigation and translations
 static/app.js         Role workspaces, product journeys and actions
@@ -92,6 +97,4 @@ docs/IMPLEMENTATION.md Data model, permissions and source decisions
 
 Not included
 No external identity, government, SMS, WhatsApp, IVR, live GPS or map integration is configured. Password recovery requires SMTP settings in production; phone OTP is not configured. Database backups, managed hosting, audit retention policy, schema migrations and independent security review are needed before production use.
-
-Once saved, reply **done**. We'll continue with `compose.yaml`.
 
