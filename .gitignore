@@ -1,11 +1,28 @@
+# Python
 __pycache__/
 *.py[cod]
-rationconnect.sqlite3
-rationconnect.sqlite3-shm
-rationconnect.sqlite3-wal
 .pytest_cache/
-node_modules/
+*.egg-info/
+.venv/
+venv/
 
+# Local databases
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
+
+# Environment variables and secrets
 .env
 .env.*
 !.env.example
+
+# Frontend dependencies
+node_modules/
+
+# Deployment
+.vercel/
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+.vscode/

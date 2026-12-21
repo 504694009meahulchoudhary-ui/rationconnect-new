@@ -2,18 +2,20 @@
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
-import argparse, hashlib, json, math, os, secrets, smtplib, ssl, threading, time, uuid, re, getpass
+import argparse, atexit, hashlib, json, logging, math, os, secrets, smtplib, ssl, threading, time, uuid, re, getpass
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from urllib.parse import quote
 import jwt
 import psycopg
+from psycopg_pool import ConnectionPool
 from psycopg.rows import dict_row
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError, InvalidHashError
 
 ROOT = Path(__file__).parent.resolve()
+LOGGER = logging.getLogger(__name__)
 DATABASE_URL = os.environ.get('DATABASE_URL', '')
 JWT_SECRET_KEY = os.environ.get('JWT_SECRET_KEY', '')
 JWT_ISSUER = 'ration-connect'
@@ -21,6 +23,9 @@ JWT_AUDIENCE = 'ration-connect-web'
 JWT_LIFETIME = int(os.environ.get('JWT_ACCESS_TOKEN_MINUTES', '480'))
 COOKIE_SECURE = os.environ.get('COOKIE_SECURE', 'false').lower() == 'true'
 LOCK = threading.RLock()
+POOL_LOCK = threading.Lock()
+POOL = None
+MIGRATION_LOCK_ID = 0x524154494F4E
 ROLES = {"beneficiary":"Asha Devi", "dealer":"Ramesh Kumar", "warehouse":"Meera Rao", "transporter":"Imran Khan", "admin":"Network administrator", "grievance":"Grievance officer"}
 ROLE_SET = set(ROLES)
 PASSWORDS = PasswordHasher()
@@ -63,26 +68,55 @@ class PGConnection:
 
 @contextmanager
 def connect():
+    global POOL
     if not DATABASE_URL: raise RuntimeError('DATABASE_URL is required. Copy .env.example to .env and configure PostgreSQL.')
-    with psycopg.connect(DATABASE_URL, row_factory=dict_row, connect_timeout=5) as raw:
+    with POOL_LOCK:
+        if POOL is None:
+            POOL = ConnectionPool(
+                conninfo=DATABASE_URL,
+                min_size=0,
+                max_size=4,
+                timeout=5,
+                kwargs={"row_factory": dict_row, "connect_timeout": 5},
+            )
+        pool = POOL
+    with pool.connection() as raw:
         yield PGConnection(raw)
+
+def close_connection_pool():
+    if POOL is not None:
+        POOL.close()
+
+atexit.register(close_connection_pool)
+
+def apply_migrations(c):
+    c.execute('SELECT pg_advisory_xact_lock(?)', (MIGRATION_LOCK_ID,))
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+    """)
+    applied = {row['version'] for row in c.execute('SELECT version FROM schema_migrations').fetchall()}
+    migration_files = sorted((ROOT / 'migrations').glob('[0-9][0-9][0-9]_*.sql'))
+    if not migration_files:
+        raise RuntimeError('No database migration files were found.')
+    for expected_version, migration_file in enumerate(migration_files, start=1):
+        version = int(migration_file.name.split('_', 1)[0])
+        if version != expected_version:
+            raise RuntimeError('Database migration versions must be contiguous and start at 001.')
+        if version in applied:
+            continue
+        c.executescript(migration_file.read_text(encoding='utf-8'))
+        c.execute(
+            'INSERT INTO schema_migrations(version, name) VALUES (?, ?)',
+            (version, migration_file.name),
+        )
 
 def init_db():
     with connect() as c:
-        c.executescript("""
-        CREATE TABLE IF NOT EXISTS users (id UUID PRIMARY KEY, email TEXT UNIQUE NOT NULL, name TEXT NOT NULL, password_hash TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('beneficiary','dealer','warehouse','transporter','admin','grievance')), active BOOLEAN NOT NULL DEFAULT TRUE, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
-        CREATE TABLE IF NOT EXISTS auth_sessions (id UUID PRIMARY KEY, user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires_at TIMESTAMPTZ NOT NULL, revoked BOOLEAN NOT NULL DEFAULT FALSE, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
-        CREATE INDEX IF NOT EXISTS idx_auth_sessions_user ON auth_sessions(user_id, expires_at);
-        CREATE TABLE IF NOT EXISTS password_reset_tokens (id UUID PRIMARY KEY, user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE, token_hash TEXT UNIQUE NOT NULL, expires_at TIMESTAMPTZ NOT NULL, used_at TIMESTAMPTZ, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
-        CREATE INDEX IF NOT EXISTS idx_password_reset_user ON password_reset_tokens(user_id, expires_at);
-        CREATE TABLE IF NOT EXISTS inventory (commodity TEXT PRIMARY KEY, opening DOUBLE PRECISION NOT NULL, received DOUBLE PRECISION NOT NULL DEFAULT 0, distributed DOUBLE PRECISION NOT NULL DEFAULT 0);
-        CREATE TABLE IF NOT EXISTS warehouse_inventory (commodity TEXT PRIMARY KEY, quantity DOUBLE PRECISION NOT NULL CHECK(quantity>=0));
-        CREATE TABLE IF NOT EXISTS consignments (id TEXT PRIMARY KEY, source TEXT, destination TEXT, commodity TEXT, dispatched DOUBLE PRECISION, received DOUBLE PRECISION DEFAULT 0, stage TEXT, delay INTEGER DEFAULT 0, updated TEXT);
-        CREATE TABLE IF NOT EXISTS events (id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, consignment_id TEXT, stage TEXT, note TEXT, actor TEXT, at TEXT);
-        CREATE TABLE IF NOT EXISTS grievances (id TEXT PRIMARY KEY, category TEXT, description TEXT, shop TEXT DEFAULT 'Kuvempunagar FPS 018', status TEXT, created TEXT, resolution TEXT DEFAULT '');
-        CREATE TABLE IF NOT EXISTS transactions (id TEXT PRIMARY KEY, commodity TEXT, quantity DOUBLE PRECISION, beneficiary TEXT, created TEXT, request_key TEXT);
-        """)
-        c.execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_transactions_request_key ON transactions(request_key)')
+        apply_migrations(c)
         if not c.execute("SELECT 1 FROM consignments WHERE id='RC-1024'").fetchone():
             seed(c)
         else:
@@ -99,14 +133,24 @@ def seed(c):
     c.execute("INSERT INTO consignments(id,source,destination,commodity,dispatched,stage,updated) VALUES ('RC-1024','Mysuru Central Warehouse','Kuvempunagar FPS 018','Rice',500,'IN_TRANSIT',?)",(now,))
     c.execute("INSERT INTO events(consignment_id,stage,note,actor,at) VALUES ('RC-1024','DISPATCHED','500 kg sealed and dispatched from warehouse','Meera Rao',?)",(now,))
     c.execute("INSERT INTO events(consignment_id,stage,note,actor,at) VALUES ('RC-1024','IN_TRANSIT','Vehicle accepted the delivery','Imran Khan',?)",(now,))
-def snapshot():
+def snapshot(role, user_id=None):
     with connect() as c:
         inv=[dict(r) | {"remaining":round(r['opening']+r['received']-r['distributed'],2)} for r in c.execute("SELECT * FROM inventory")]
         warehouse=[dict(r) for r in c.execute("SELECT * FROM warehouse_inventory")]
         cons=[dict(r) for r in c.execute("SELECT * FROM consignments ORDER BY updated DESC")]
-        grievances=[dict(r) for r in c.execute("SELECT * FROM grievances ORDER BY created DESC")]
-        tx=[dict(r) for r in c.execute("SELECT * FROM transactions ORDER BY created DESC")]
-        ev=[dict(r) for r in c.execute("SELECT * FROM events ORDER BY id DESC LIMIT 12")]
+        if role == 'beneficiary':
+            grievances=[dict(r) for r in c.execute("SELECT id,category,description,shop,status,created,resolution FROM grievances WHERE user_id=? ORDER BY created DESC",(user_id,))]
+            tx=[dict(r) for r in c.execute("SELECT id,commodity,quantity,beneficiary,created FROM transactions WHERE beneficiary_user_id=? ORDER BY created DESC",(user_id,))]
+        elif role in ('admin','grievance'):
+            grievances=[dict(r) for r in c.execute("SELECT id,category,description,shop,status,created,resolution FROM grievances ORDER BY created DESC")]
+            tx=[dict(r) for r in c.execute("SELECT id,commodity,quantity,beneficiary,created FROM transactions ORDER BY created DESC")] if role == 'admin' else []
+        elif role == 'dealer':
+            grievances=[]
+            tx=[dict(r) for r in c.execute("SELECT id,commodity,quantity,beneficiary,created FROM transactions ORDER BY created DESC")]
+        else:
+            grievances=[]
+            tx=[]
+        ev=[] if role == 'beneficiary' else [dict(r) for r in c.execute("SELECT * FROM events ORDER BY id DESC LIMIT 12")]
         return {"inventory":inv,"warehouseInventory":warehouse,"consignments":cons,"grievances":grievances,"transactions":tx,"events":ev,"metrics":{"consignments":len(cons),"inTransit":sum(x['stage'] in ('DISPATCHED','IN_TRANSIT','DELAYED') for x in cons),"discrepancies":sum(x['stage']=='DISCREPANCY' for x in cons),"complaints":sum(x['status'] not in ('RESOLVED','CLOSED') for x in grievances),"available":sum(x['stage']=='AVAILABLE' for x in cons)}}
 
 class Handler(SimpleHTTPRequestHandler):
@@ -133,24 +177,33 @@ class Handler(SimpleHTTPRequestHandler):
             with connect() as c:
                 row=c.execute('SELECT u.id,u.email,u.name,u.role,u.active,s.revoked FROM auth_sessions s JOIN users u ON u.id=s.user_id WHERE s.id=? AND s.user_id=? AND s.expires_at>NOW()', (uuid.UUID(claims['jti']),uuid.UUID(claims['sub']))).fetchone()
             return dict(row) if row and row['active'] and not row['revoked'] else None
-        except (jwt.InvalidTokenError, psycopg.Error, RuntimeError, ValueError): return None
+        except (jwt.InvalidTokenError, ValueError): return None
     def role(self):
         user=self.current_user()
         return user['role'] if user else None
-    def require(self,*roles):
+    def require_user(self,*roles):
         user=self.current_user()
         if not user: self.send_json(401,{"error":"Sign in to continue."}); return None
         if roles and user['role'] not in roles: self.send_json(403,{"error":"Your account is not authorised for this action."}); return None
-        return user['role']
+        return user
+    def require(self,*roles):
+        user=self.require_user(*roles)
+        return user['role'] if user else None
     def do_GET(self):
         path=urlparse(self.path).path
         if path=='/api/state':
-            role=self.require()
-            if not role: return
-            data=snapshot()
-            if role not in ('beneficiary','dealer','admin','grievance'): data['grievances']=[]
-            if role not in ('beneficiary','dealer','admin'): data['transactions']=[]
-            if role=='beneficiary': data['events']=[]
+            user=self.require_user()
+            if not user: return
+            role=user['role']
+            data=snapshot(role,user['id'])
+            if role == 'dealer':
+                with connect() as c:
+                    data['beneficiaries']=[
+                        {'id':str(row['id']),'name':row['name']}
+                        for row in c.execute(
+                            "SELECT id,name FROM users WHERE role='beneficiary' AND active=TRUE ORDER BY name"
+                        )
+                    ]
             self.send_json(200,data); return
         if path=='/api/public/status':
             with connect() as c: item=rowdict(c.execute("SELECT id,commodity,dispatched,received,destination,stage,delay,updated FROM consignments WHERE id='RC-1024'").fetchone())
@@ -174,7 +227,9 @@ class Handler(SimpleHTTPRequestHandler):
             try:
                 with connect() as c: c.execute('SELECT 1')
                 self.send_json(200,{"ok":True,"database":"postgresql","mode":"fictional product preview"})
-            except Exception: self.send_json(503,{"ok":False,"database":"unavailable"})
+            except Exception:
+                LOGGER.exception('Database health check failed')
+                self.send_json(503,{"ok":False,"database":"unavailable"})
             return
         if path.startswith('/api/'): self.send_json(404,{"error":"Not found"}); return
         if path=='/' or not Path(path.lstrip('/')).suffix: self.path='/index.html'
@@ -271,7 +326,7 @@ class Handler(SimpleHTTPRequestHandler):
             with LOCK:
                 with connect() as c:
                     c.execute('DELETE FROM events'); c.execute('DELETE FROM transactions'); c.execute('DELETE FROM grievances'); c.execute('DELETE FROM consignments'); c.execute('DELETE FROM inventory'); c.execute('DELETE FROM warehouse_inventory'); seed(c)
-            self.send_json(200,{"ok":True,"state":snapshot()}); return
+            self.send_json(200,{"ok":True,"state":snapshot('admin')}); return
         if path=='/api/warehouse/dispatch':
             role=self.require('warehouse')
             if not role:return
@@ -285,7 +340,7 @@ class Handler(SimpleHTTPRequestHandler):
                 if not stock or qty>stock['quantity']:self.send_json(409,{"error":"That quantity exceeds warehouse stock."});return
                 cid='RC-'+secrets.token_hex(3).upper(); now=stamp(); c.execute('UPDATE warehouse_inventory SET quantity=quantity-? WHERE commodity=?',(qty,commodity)); c.execute("INSERT INTO consignments(id,source,destination,commodity,dispatched,stage,updated) VALUES (?,?,?,?,?,'DISPATCHED',?)",(cid,'Mysuru Central Warehouse',destination,commodity,qty,now))
                 c.execute("INSERT INTO events(consignment_id,stage,note,actor,at) VALUES (?,?,?,?,?)",(cid,'ALLOCATED',f'{qty:g} kg allocated to {destination}',ROLES[role],now)); c.execute("INSERT INTO events(consignment_id,stage,note,actor,at) VALUES (?,?,?,?,?)",(cid,'DISPATCHED',f'{qty:g} kg dispatched from warehouse',ROLES[role],now))
-            self.send_json(201,{"ok":True,"id":cid,"state":snapshot()});return
+            self.send_json(201,{"ok":True,"id":cid,"state":snapshot('warehouse')});return
         if path=='/api/consignments/checkpoint':
             role=self.require('transporter');
             if not role:return
@@ -300,7 +355,7 @@ class Handler(SimpleHTTPRequestHandler):
                 else: c.execute("UPDATE consignments SET stage=?,updated=? WHERE id=?",(stage,stamp(),cid)); underlying=stage
                 note=str(data.get('note') or ('Delay reported; delivery stage remains '+underlying if stage=='DELAYED' else 'Checkpoint recorded: '+stage))[:240]
                 c.execute("INSERT INTO events(consignment_id,stage,note,actor,at) VALUES (?,?,?,?,?)",(cid,stage,note,ROLES[role],stamp()))
-            self.send_json(200,{"ok":True,"state":snapshot()});return
+            self.send_json(200,{"ok":True,"state":snapshot('transporter')});return
         if path=='/api/consignments/verify':
             role=self.require('dealer');
             if not role:return
@@ -316,40 +371,47 @@ class Handler(SimpleHTTPRequestHandler):
                 c.execute('UPDATE consignments SET received=?,stage=?,updated=? WHERE id=?',(qty,stage,stamp(),cid))
                 if stage=='AVAILABLE':c.execute('UPDATE inventory SET received=received+? WHERE commodity=?',(qty,item['commodity']))
                 c.execute("INSERT INTO events(consignment_id,stage,note,actor,at) VALUES (?,?,?,?,?)",(cid,stage,f"Received {qty:g} kg against {item['dispatched']:g} kg dispatched"+("; discrepancy flagged for review" if stage=='DISCREPANCY' else "; stock is now available"),ROLES[role],stamp()))
-            self.send_json(200,{"ok":True,"stage":stage,"notification":stage=='AVAILABLE',"state":snapshot()});return
+            self.send_json(200,{"ok":True,"stage":stage,"notification":stage=='AVAILABLE',"state":snapshot('dealer')});return
         if path=='/api/transactions':
             role=self.require('dealer');
             if not role:return
-            commodity=data.get('commodity'); beneficiary=str(data.get('beneficiary','Asha Devi'))[:100]
+            commodity=data.get('commodity')
+            try: beneficiary_user_id=uuid.UUID(str(data.get('beneficiary_id','')))
+            except ValueError:self.send_json(400,{"error":"Choose a valid beneficiary account."});return
             try: qty=float(data.get('quantity'))
             except (TypeError,ValueError): self.send_json(400,{"error":"Enter a valid quantity."});return
             if not math.isfinite(qty) or qty<=0:self.send_json(400,{"error":"Quantity must be a finite number greater than zero."});return
             request_key=str(data.get('request_key',''))[:100]
             if not request_key:self.send_json(400,{"error":"A transaction request key is required."});return
             with LOCK,connect() as c:
+                household=c.execute("SELECT id,name FROM users WHERE id=? AND role='beneficiary' AND active=TRUE",(beneficiary_user_id,)).fetchone()
+                if not household:self.send_json(404,{"error":"That beneficiary account is not available."});return
+                beneficiary=household['name']
                 previous=c.execute('SELECT * FROM transactions WHERE request_key=?',(request_key,)).fetchone()
                 if previous:
-                    receipt=dict(previous) | {"shop":"Kuvempunagar FPS 018","demo":True}
-                    self.send_json(200,{"ok":True,"duplicate":True,"receipt":receipt,"state":snapshot()});return
+                    if previous['beneficiary_user_id'] != beneficiary_user_id or previous['commodity'] != commodity or previous['quantity'] != qty:
+                        self.send_json(409,{"error":"That transaction request key was already used for a different distribution."});return
+                    receipt={key:previous[key] for key in ('id','commodity','quantity','beneficiary','created')} | {"shop":"Kuvempunagar FPS 018","demo":True}
+                    self.send_json(200,{"ok":True,"duplicate":True,"receipt":receipt,"state":snapshot('dealer')});return
                 stock=c.execute('SELECT opening+received-distributed AS available FROM inventory WHERE commodity=?',(commodity,)).fetchone()
                 if not stock or qty>stock['available']:self.send_json(409,{"error":"That quantity exceeds available stock."});return
                 limits={"Rice":15.0,"Wheat":10.0}
                 limit=limits.get(commodity)
                 if limit is None:self.send_json(400,{"error":"Choose a supported demonstration commodity."});return
-                collected=c.execute('SELECT COALESCE(SUM(quantity),0) AS total FROM transactions WHERE beneficiary=? AND commodity=?',(beneficiary,commodity)).fetchone()['total']
+                collected=c.execute('SELECT COALESCE(SUM(quantity),0) AS total FROM transactions WHERE beneficiary_user_id=? AND commodity=?',(beneficiary_user_id,commodity)).fetchone()['total']
                 if collected+qty>limit:self.send_json(409,{"error":f"That exceeds the illustrative {limit:g} kg monthly {commodity.lower()} entitlement for this sample household."});return
-                tid='TX-'+secrets.token_hex(3).upper(); created=stamp(); c.execute('UPDATE inventory SET distributed=distributed+? WHERE commodity=?',(qty,commodity)); c.execute('INSERT INTO transactions(id,commodity,quantity,beneficiary,created,request_key) VALUES (?,?,?,?,?,?)',(tid,commodity,qty,beneficiary,created,request_key))
-            self.send_json(201,{"ok":True,"receipt":{"id":tid,"commodity":commodity,"quantity":qty,"beneficiary":beneficiary,"created":created,"shop":"Kuvempunagar FPS 018","demo":True},"state":snapshot()});return
+                tid='TX-'+secrets.token_hex(3).upper(); created=stamp(); c.execute('UPDATE inventory SET distributed=distributed+? WHERE commodity=?',(qty,commodity)); c.execute('INSERT INTO transactions(id,commodity,quantity,beneficiary,created,request_key,beneficiary_user_id) VALUES (?,?,?,?,?,?,?)',(tid,commodity,qty,beneficiary,created,request_key,beneficiary_user_id))
+            self.send_json(201,{"ok":True,"receipt":{"id":tid,"commodity":commodity,"quantity":qty,"beneficiary":beneficiary,"created":created,"shop":"Kuvempunagar FPS 018","demo":True},"state":snapshot('dealer')});return
         if path=='/api/grievances':
-            role=self.require('beneficiary');
-            if not role:return
+            user=self.require_user('beneficiary')
+            if not user:return
             category=str(data.get('category','Other'))[:60]; description=str(data.get('description','')).strip()[:1000]; shop=str(data.get('shop','Kuvempunagar FPS 018')).strip()[:120]
             categories={'Ration not received','Partial quantity','Dealer refused distribution','Authentication issue','Shop closed','Incorrect entitlement','Other'}
             if category not in categories:self.send_json(400,{"error":"Choose a listed grievance category."});return
             if len(description)<5:self.send_json(400,{"error":"Please add a little more detail."});return
             gid='RCG-'+secrets.token_hex(3).upper()
-            with connect() as c:c.execute('INSERT INTO grievances(id,category,description,shop,status,created) VALUES (?,?,?,?,?,?)',(gid,category,description,shop,'SUBMITTED',stamp()))
-            self.send_json(201,{"ok":True,"id":gid,"state":snapshot()});return
+            with connect() as c:c.execute('INSERT INTO grievances(id,category,description,shop,status,created,user_id) VALUES (?,?,?,?,?,?,?)',(gid,category,description,shop,'SUBMITTED',stamp(),user['id']))
+            self.send_json(201,{"ok":True,"id":gid,"state":snapshot('beneficiary',user['id'])});return
         if path=='/api/grievances/update':
             role=self.require('grievance');
             if not role:return
@@ -361,7 +423,7 @@ class Handler(SimpleHTTPRequestHandler):
                 allowed={'SUBMITTED':{'UNDER_REVIEW','ACTION_REQUIRED','RESOLVED'},'UNDER_REVIEW':{'ACTION_REQUIRED','RESOLVED'},'ACTION_REQUIRED':{'UNDER_REVIEW','RESOLVED'},'RESOLVED':{'CLOSED'},'CLOSED':set()}
                 if status not in allowed[item['status']]:self.send_json(409,{"error":f"Cannot move a {item['status']} grievance to {status}."});return
                 c.execute('UPDATE grievances SET status=?,resolution=? WHERE id=?',(status,note,gid))
-            self.send_json(200,{"ok":True,"state":snapshot()});return
+            self.send_json(200,{"ok":True,"state":snapshot('grievance')});return
         self.send_json(404,{"error":"Not found"})
 
 def create_user(role,email,name):
