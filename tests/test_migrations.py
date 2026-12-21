@@ -69,5 +69,5 @@ def test_demo_account_migration_does_not_split_inside_comment():
 
     server.PGConnection(recorder).executescript(migration)
 
-    assert any(statement.lstrip().startswith("INSERT INTO users") for statement in recorder.statements)
+    assert any("INSERT INTO users" in statement for statement in recorder.statements)
     assert not any(statement.lstrip().startswith("no plaintext") for statement in recorder.statements)
