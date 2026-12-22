@@ -79,7 +79,7 @@ init();
 function initParcelInteraction(){
  const parcel=document.getElementById('consignmentObject');
  if(!parcel)return;
- let rotationX=-10,rotationY=-34,activePointer=null,lastX=0,lastY=0;
+ let rotationX=-10,rotationY=-42,activePointer=null,lastX=0,lastY=0;
  const clamp=value=>Math.max(-80,Math.min(80,value));
  const scale=window.matchMedia('(max-width:700px)').matches?0.82:1;
  const render=()=>{parcel.style.transform=`translate(-50%,-50%) scale(${scale}) rotateX(${rotationX}deg) rotateY(${rotationY}deg)`};
@@ -109,9 +109,24 @@ function initParcelInteraction(){
   else if(event.key==='ArrowRight')rotationY+=step;
   else if(event.key==='ArrowUp')rotationX=clamp(rotationX-step);
   else if(event.key==='ArrowDown')rotationX=clamp(rotationX+step);
-  else if(event.key==='Home'){rotationX=-10;rotationY=-34}
+  else if(event.key==='Home'){rotationX=-10;rotationY=-42}
   else return;
   event.preventDefault();activate();
  });
+ render();
+ const reduceMotion=window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+ if(!reduceMotion){
+  let previousTime=0;
+  const animate=now=>{
+   if(previousTime&&activePointer===null){
+    rotationY+=(Math.min(now-previousTime,50))*0.006;
+    render();
+   }
+   previousTime=now;
+   requestAnimationFrame(animate);
+  };
+  requestAnimationFrame(animate);
+ }
+
 }
 initParcelInteraction();
