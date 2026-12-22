@@ -79,9 +79,10 @@ init();
 function initParcelInteraction(){
  const parcel=document.getElementById('consignmentObject');
  if(!parcel)return;
- let rotationX=-7,rotationY=-24,activePointer=null,lastX=0,lastY=0;
+ let rotationX=-10,rotationY=-34,activePointer=null,lastX=0,lastY=0;
  const clamp=value=>Math.max(-80,Math.min(80,value));
- const render=()=>{parcel.style.transform=`translate(-50%,-50%) rotateX(${rotationX}deg) rotateY(${rotationY}deg)`};
+ const scale=window.matchMedia('(max-width:700px)').matches?0.82:1;
+ const render=()=>{parcel.style.transform=`translate(-50%,-50%) scale(${scale}) rotateX(${rotationX}deg) rotateY(${rotationY}deg)`};
  const activate=()=>{parcel.classList.add('is-interactive');render()};
  parcel.addEventListener('pointerdown',event=>{
   if(event.button!==0)return;
@@ -108,7 +109,7 @@ function initParcelInteraction(){
   else if(event.key==='ArrowRight')rotationY+=step;
   else if(event.key==='ArrowUp')rotationX=clamp(rotationX-step);
   else if(event.key==='ArrowDown')rotationX=clamp(rotationX+step);
-  else if(event.key==='Home'){rotationX=-7;rotationY=-24}
+  else if(event.key==='Home'){rotationX=-10;rotationY=-34}
   else return;
   event.preventDefault();activate();
  });
