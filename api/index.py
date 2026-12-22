@@ -161,6 +161,11 @@ async def homepage():
     return FileResponse(STATIC_DIR / "index.html")
 
 
+@app.get("/favicon.ico")
+async def legacy_favicon():
+    return FileResponse(STATIC_DIR / "favicon.svg", media_type="image/svg+xml")
+
+
 @app.get("/{path:path}")
 async def frontend_routes(path: str):
     decoded_path = unquote(path)

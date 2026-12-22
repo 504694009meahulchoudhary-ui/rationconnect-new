@@ -191,6 +191,9 @@ class Handler(SimpleHTTPRequestHandler):
         return user['role'] if user else None
     def do_GET(self):
         path=urlparse(self.path).path
+        if path=='/favicon.ico':
+            self.path='/favicon.svg'
+            return super().do_GET()
         if path=='/api/state':
             user=self.require_user()
             if not user: return
