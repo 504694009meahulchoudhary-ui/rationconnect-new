@@ -91,11 +91,11 @@ function initParcelInteraction(){
  };
  const faces=[
   {name:'front',points:['ftl','ftr','fbr','fbl'],normal:[0,0,1],color:'#e5b66a',detail:'front'},
-  {name:'back',points:['btr','btl','bbl','bbr'],normal:[0,0,-1],color:'#d5a45f'},
+  {name:'back',points:['btr','btl','bbl','bbr'],normal:[0,0,-1],color:'#d5a45f',detail:'back'},
   {name:'right',points:['ftr','btr','bbr','fbr'],normal:[1,0,0],color:'#bd8545',detail:'right'},
-  {name:'left',points:['btl','ftl','fbl','bbl'],normal:[-1,0,0],color:'#c48c4b'},
+  {name:'left',points:['btl','ftl','fbl','bbl'],normal:[-1,0,0],color:'#c48c4b',detail:'left'},
   {name:'top',points:['btl','btr','ftr','ftl'],normal:[0,-1,0],color:'#edc77f',detail:'top'},
-  {name:'bottom',points:['fbl','fbr','bbr','bbl'],normal:[0,1,0],color:'#a9753d'}
+  {name:'bottom',points:['fbl','fbr','bbr','bbl'],normal:[0,1,0],color:'#a9753d',detail:'bottom'}
  ];
  function rotate(point){
   const xRad=rotationX*Math.PI/180,yRad=rotationY*Math.PI/180;
@@ -114,8 +114,8 @@ function initParcelInteraction(){
  }
  function paintDetail(face,points){
   let faceWidth=160,faceHeight=160;
-  if(face.detail==='right')faceWidth=100;
-  if(face.detail==='top')faceHeight=100;
+  if(face.detail==='right'||face.detail==='left')faceWidth=100;
+  if(face.detail==='top'||face.detail==='bottom')faceHeight=100;
   const p0=points[0],p1=points[1],p3=points[3];
   const a=(p1[0]-p0[0])/faceWidth,b=(p1[1]-p0[1])/faceWidth;
   const c=(p3[0]-p0[0])/faceHeight,d=(p3[1]-p0[1])/faceHeight;
@@ -131,6 +131,16 @@ function initParcelInteraction(){
   }else if(face.detail==='right'){
    ctx.font='700 17px Arial,sans-serif';ctx.fillText('500 KG',50,67);
    ctx.font='600 8px Arial,sans-serif';ctx.fillText('VERIFIED',50,88);ctx.fillText('ROUTE',50,101);
+  }else if(face.detail==='back'){
+   ctx.font='700 12px Arial,sans-serif';ctx.fillText('RATION CONNECT',80,42);
+   ctx.font='700 23px Arial,sans-serif';ctx.fillText('RC - 1024',80,78);
+   ctx.font='600 9px Arial,sans-serif';ctx.fillText('TRACEABLE RECORD',80,103);
+  }else if(face.detail==='left'){
+   ctx.font='700 10px Arial,sans-serif';ctx.fillText('WAREHOUSE',50,51);
+   ctx.font='600 8px Arial,sans-serif';ctx.fillText('MYSURU CENTRAL',50,72);ctx.fillText('DISPATCHED',50,93);
+  }else if(face.detail==='bottom'){
+   ctx.font='700 12px Arial,sans-serif';ctx.fillText('SAMPLE RECORD',80,43);
+   ctx.font='600 9px Arial,sans-serif';ctx.fillText('VERIFIED HANDOFF',80,62);ctx.fillText('RC - 1024',80,80);
   }else{
    ctx.strokeStyle='#183a35';ctx.lineWidth=2.5;ctx.beginPath();ctx.arc(80,50,17,0,Math.PI*2);ctx.stroke();
    ctx.font='700 11px Arial,sans-serif';ctx.fillText('RC',80,54);
