@@ -76,3 +76,41 @@ function init(){setStep(0);const sceneCopy=[['One consignment ID','A traceable r
 $('#statusForm').onsubmit=async e=>{e.preventDefault();const refreshed=await showPublicStatus();const result=$('#statusResult');result.animate([{transform:'translateY(6px)',opacity:.5},{transform:'none',opacity:1}],{duration:250});toast(refreshed?'Status refreshed from the local demonstration record.':'Sample status is temporarily unavailable.',!refreshed)};$('#languageButton').onclick=()=>window.rcPages?.setLanguage();showPublicStatus();window.rcRenderWorkspace=renderWorkspace;window.rcPages?.boot()}
 init();
 
+function initParcelInteraction(){
+ const parcel=document.getElementById('consignmentObject');
+ if(!parcel)return;
+ let rotationX=-7,rotationY=-24,activePointer=null,lastX=0,lastY=0;
+ const clamp=value=>Math.max(-80,Math.min(80,value));
+ const render=()=>{parcel.style.transform=`translate(-50%,-50%) rotateX(${rotationX}deg) rotateY(${rotationY}deg)`};
+ const activate=()=>{parcel.classList.add('is-interactive');render()};
+ parcel.addEventListener('pointerdown',event=>{
+  if(event.button!==0)return;
+  event.preventDefault();
+  activePointer=event.pointerId;lastX=event.clientX;lastY=event.clientY;
+  parcel.setPointerCapture(event.pointerId);
+  activate();parcel.classList.add('is-dragging');
+ });
+ parcel.addEventListener('pointermove',event=>{
+  if(event.pointerId!==activePointer)return;
+  rotationY+=(event.clientX-lastX)*0.7;
+  rotationX=clamp(rotationX-(event.clientY-lastY)*0.7);
+  lastX=event.clientX;lastY=event.clientY;render();
+ });
+ const endDrag=event=>{
+  if(event.pointerId!==activePointer)return;
+  activePointer=null;parcel.classList.remove('is-dragging');
+ };
+ parcel.addEventListener('pointerup',endDrag);
+ parcel.addEventListener('pointercancel',endDrag);
+ parcel.addEventListener('keydown',event=>{
+  const step=10;
+  if(event.key==='ArrowLeft')rotationY-=step;
+  else if(event.key==='ArrowRight')rotationY+=step;
+  else if(event.key==='ArrowUp')rotationX=clamp(rotationX-step);
+  else if(event.key==='ArrowDown')rotationX=clamp(rotationX+step);
+  else if(event.key==='Home'){rotationX=-7;rotationY=-24}
+  else return;
+  event.preventDefault();activate();
+ });
+}
+initParcelInteraction();
