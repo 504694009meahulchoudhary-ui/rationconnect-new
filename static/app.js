@@ -82,7 +82,7 @@ function initParcelInteraction(){
  const ctx=canvas?.getContext('2d');
  if(!parcel||!canvas||!ctx)return;
  let rotationX=-10,rotationY=-42,activePointer=null,lastX=0,lastY=0;
- let width=300,height=260,pixelRatio=1,previousTime=0;
+ let width=300,height=260,pixelRatio=1,previousTime=0,autoCenter=-42,autoPhase=0;
  const clamp=value=>Math.max(-80,Math.min(80,value));
  const reduceMotion=window.matchMedia('(prefers-reduced-motion: reduce)').matches;
  const vertices={
@@ -160,25 +160,25 @@ function initParcelInteraction(){
  const observer=new ResizeObserver(resize);observer.observe(canvas);resize();
  parcel.addEventListener('pointerdown',event=>{
   if(event.button!==0)return;
-  event.preventDefault();activePointer=event.pointerId;lastX=event.clientX;lastY=event.clientY;
+  event.preventDefault();activePointer=event.pointerId;lastX=event.clientX;lastY=event.clientY;autoCenter=rotationY;autoPhase=0;
   parcel.setPointerCapture(event.pointerId);parcel.classList.add('is-dragging');
  });
  parcel.addEventListener('pointermove',event=>{
   if(event.pointerId!==activePointer)return;
   rotationY+=(event.clientX-lastX)*0.7;rotationX=clamp(rotationX-(event.clientY-lastY)*0.7);
-  lastX=event.clientX;lastY=event.clientY;draw();
+  lastX=event.clientX;lastY=event.clientY;autoCenter=rotationY;autoPhase=0;draw();
  });
- const endDrag=event=>{if(event.pointerId!==activePointer)return;activePointer=null;parcel.classList.remove('is-dragging')};
+ const endDrag=event=>{if(event.pointerId!==activePointer)return;activePointer=null;autoCenter=rotationY;autoPhase=0;parcel.classList.remove('is-dragging')};
  parcel.addEventListener('pointerup',endDrag);parcel.addEventListener('pointercancel',endDrag);
  parcel.addEventListener('keydown',event=>{
   const step=10;
   if(event.key==='ArrowLeft')rotationY-=step;else if(event.key==='ArrowRight')rotationY+=step;
   else if(event.key==='ArrowUp')rotationX=clamp(rotationX-step);else if(event.key==='ArrowDown')rotationX=clamp(rotationX+step);
   else if(event.key==='Home'){rotationX=-10;rotationY=-42}else return;
-  event.preventDefault();draw();
+  event.preventDefault();autoCenter=rotationY;autoPhase=0;draw();
  });
  if(!reduceMotion){
-  const animate=now=>{if(previousTime&&activePointer===null){rotationY+=(Math.min(now-previousTime,50))*0.006;draw()}previousTime=now;requestAnimationFrame(animate)};
+  const animate=now=>{if(previousTime&&activePointer===null){autoPhase+=Math.min(now-previousTime,50)*0.0008;rotationY=autoCenter+Math.sin(autoPhase)*18;draw()}previousTime=now;requestAnimationFrame(animate)};
   requestAnimationFrame(animate);
  }
 }
