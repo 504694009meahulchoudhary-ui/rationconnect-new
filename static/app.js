@@ -78,55 +78,108 @@ init();
 
 function initParcelInteraction(){
  const parcel=document.getElementById('consignmentObject');
- if(!parcel)return;
+ const canvas=document.getElementById('consignmentCanvas');
+ const ctx=canvas?.getContext('2d');
+ if(!parcel||!canvas||!ctx)return;
  let rotationX=-10,rotationY=-42,activePointer=null,lastX=0,lastY=0;
+ let width=300,height=260,pixelRatio=1,previousTime=0;
  const clamp=value=>Math.max(-80,Math.min(80,value));
- const scale=window.matchMedia('(max-width:700px)').matches?0.82:1;
- const render=()=>{parcel.style.transform=`translate(-50%,-50%) scale(${scale}) rotateX(${rotationX}deg) rotateY(${rotationY}deg)`};
- const activate=()=>{parcel.classList.add('is-interactive');render()};
+ const reduceMotion=window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+ const vertices={
+  ftl:[-80,-80,50],ftr:[80,-80,50],fbr:[80,80,50],fbl:[-80,80,50],
+  btl:[-80,-80,-50],btr:[80,-80,-50],bbr:[80,80,-50],bbl:[-80,80,-50]
+ };
+ const faces=[
+  {name:'front',points:['ftl','ftr','fbr','fbl'],normal:[0,0,1],color:'#e5b66a',detail:'front'},
+  {name:'back',points:['btr','btl','bbl','bbr'],normal:[0,0,-1],color:'#d5a45f'},
+  {name:'right',points:['ftr','btr','bbr','fbr'],normal:[1,0,0],color:'#bd8545',detail:'right'},
+  {name:'left',points:['btl','ftl','fbl','bbl'],normal:[-1,0,0],color:'#c48c4b'},
+  {name:'top',points:['btl','btr','ftr','ftl'],normal:[0,-1,0],color:'#edc77f',detail:'top'},
+  {name:'bottom',points:['fbl','fbr','bbr','bbl'],normal:[0,1,0],color:'#a9753d'}
+ ];
+ function rotate(point){
+  const xRad=rotationX*Math.PI/180,yRad=rotationY*Math.PI/180;
+  const y=point[1]*Math.cos(xRad)-point[2]*Math.sin(xRad);
+  const z=point[1]*Math.sin(xRad)+point[2]*Math.cos(xRad);
+  return [point[0]*Math.cos(yRad)+z*Math.sin(yRad),y,-point[0]*Math.sin(yRad)+z*Math.cos(yRad)];
+ }
+ function project(point){
+  const focal=560,scale=focal/(focal-point[2]);
+  return [width/2+point[0]*scale,height/2+point[1]*scale];
+ }
+ function pathPolygon(points){
+  ctx.beginPath();ctx.moveTo(points[0][0],points[0][1]);
+  for(let i=1;i<points.length;i++)ctx.lineTo(points[i][0],points[i][1]);
+  ctx.closePath();
+ }
+ function paintDetail(face,points){
+  let faceWidth=160,faceHeight=160;
+  if(face.detail==='right')faceWidth=100;
+  if(face.detail==='top')faceHeight=100;
+  const p0=points[0],p1=points[1],p3=points[3];
+  const a=(p1[0]-p0[0])/faceWidth,b=(p1[1]-p0[1])/faceWidth;
+  const c=(p3[0]-p0[0])/faceHeight,d=(p3[1]-p0[1])/faceHeight;
+  ctx.save();ctx.setTransform(pixelRatio*a,pixelRatio*b,pixelRatio*c,pixelRatio*d,pixelRatio*p0[0],pixelRatio*p0[1]);
+  ctx.strokeStyle='#d29b52';ctx.lineWidth=4;ctx.strokeRect(5,5,faceWidth-10,faceHeight-10);
+  ctx.fillStyle='#183a35';ctx.textAlign='center';ctx.textBaseline='alphabetic';
+  if(face.detail==='front'){
+   ctx.font='700 10px Arial,sans-serif';ctx.fillText('RATION CONNECT',80,31);
+   ctx.font='700 25px Arial,sans-serif';ctx.fillText('RC - 1024',80,72);
+   ctx.font='600 9px Arial,sans-serif';ctx.fillText('FOODGRAIN',80,95);ctx.fillText('CONSIGNMENT',80,108);
+   ctx.strokeStyle='#183a35';ctx.lineWidth=1.4;ctx.beginPath();ctx.moveTo(45,132);ctx.lineTo(115,132);ctx.stroke();
+   for(const [x,fill] of [[45,'#183a35'],[80,'#183a35'],[115,'#e8a33d']]){ctx.beginPath();ctx.arc(x,132,5,0,Math.PI*2);ctx.fillStyle=fill;ctx.fill()}
+  }else if(face.detail==='right'){
+   ctx.font='700 17px Arial,sans-serif';ctx.fillText('500 KG',50,67);
+   ctx.font='600 8px Arial,sans-serif';ctx.fillText('VERIFIED',50,88);ctx.fillText('ROUTE',50,101);
+  }else{
+   ctx.strokeStyle='#183a35';ctx.lineWidth=2.5;ctx.beginPath();ctx.arc(80,50,17,0,Math.PI*2);ctx.stroke();
+   ctx.font='700 11px Arial,sans-serif';ctx.fillText('RC',80,54);
+  }
+  ctx.restore();ctx.setTransform(pixelRatio,0,0,pixelRatio,0,0);
+ }
+ function draw(){
+  ctx.setTransform(pixelRatio,0,0,pixelRatio,0,0);ctx.clearRect(0,0,width,height);
+  ctx.save();ctx.fillStyle='rgba(15,46,43,.16)';ctx.filter='blur(12px)';ctx.beginPath();ctx.ellipse(width/2,height*.86,77,17,0,0,Math.PI*2);ctx.fill();ctx.restore();
+  const transformed=faces.map(face=>{
+   const points=face.points.map(key=>project(rotate(vertices[key])));
+   const normal=rotate(face.normal);
+   const depth=face.points.reduce((sum,key)=>sum+rotate(vertices[key])[2],0)/4;
+   return {...face,points,depth,visible:normal[2]>0.015};
+  }).filter(face=>face.visible).sort((a,b)=>a.depth-b.depth);
+  for(const face of transformed){
+   pathPolygon(face.points);ctx.fillStyle=face.color;ctx.fill();
+   ctx.strokeStyle='#e7bd79';ctx.lineWidth=1.5;ctx.stroke();
+   if(face.detail)paintDetail(face,face.points);
+  }
+ }
+ function resize(){
+  const rect=canvas.getBoundingClientRect();if(!rect.width||!rect.height)return;
+  width=rect.width;height=rect.height;pixelRatio=Math.min(window.devicePixelRatio||1,2);
+  canvas.width=Math.round(width*pixelRatio);canvas.height=Math.round(height*pixelRatio);draw();
+ }
+ const observer=new ResizeObserver(resize);observer.observe(canvas);resize();
  parcel.addEventListener('pointerdown',event=>{
   if(event.button!==0)return;
-  event.preventDefault();
-  activePointer=event.pointerId;lastX=event.clientX;lastY=event.clientY;
-  parcel.setPointerCapture(event.pointerId);
-  activate();parcel.classList.add('is-dragging');
+  event.preventDefault();activePointer=event.pointerId;lastX=event.clientX;lastY=event.clientY;
+  parcel.setPointerCapture(event.pointerId);parcel.classList.add('is-dragging');
  });
  parcel.addEventListener('pointermove',event=>{
   if(event.pointerId!==activePointer)return;
-  rotationY+=(event.clientX-lastX)*0.7;
-  rotationX=clamp(rotationX-(event.clientY-lastY)*0.7);
-  lastX=event.clientX;lastY=event.clientY;render();
+  rotationY+=(event.clientX-lastX)*0.7;rotationX=clamp(rotationX-(event.clientY-lastY)*0.7);
+  lastX=event.clientX;lastY=event.clientY;draw();
  });
- const endDrag=event=>{
-  if(event.pointerId!==activePointer)return;
-  activePointer=null;parcel.classList.remove('is-dragging');
- };
- parcel.addEventListener('pointerup',endDrag);
- parcel.addEventListener('pointercancel',endDrag);
+ const endDrag=event=>{if(event.pointerId!==activePointer)return;activePointer=null;parcel.classList.remove('is-dragging')};
+ parcel.addEventListener('pointerup',endDrag);parcel.addEventListener('pointercancel',endDrag);
  parcel.addEventListener('keydown',event=>{
   const step=10;
-  if(event.key==='ArrowLeft')rotationY-=step;
-  else if(event.key==='ArrowRight')rotationY+=step;
-  else if(event.key==='ArrowUp')rotationX=clamp(rotationX-step);
-  else if(event.key==='ArrowDown')rotationX=clamp(rotationX+step);
-  else if(event.key==='Home'){rotationX=-10;rotationY=-42}
-  else return;
-  event.preventDefault();activate();
+  if(event.key==='ArrowLeft')rotationY-=step;else if(event.key==='ArrowRight')rotationY+=step;
+  else if(event.key==='ArrowUp')rotationX=clamp(rotationX-step);else if(event.key==='ArrowDown')rotationX=clamp(rotationX+step);
+  else if(event.key==='Home'){rotationX=-10;rotationY=-42}else return;
+  event.preventDefault();draw();
  });
- render();
- const reduceMotion=window.matchMedia('(prefers-reduced-motion: reduce)').matches;
  if(!reduceMotion){
-  let previousTime=0;
-  const animate=now=>{
-   if(previousTime&&activePointer===null){
-    rotationY+=(Math.min(now-previousTime,50))*0.006;
-    render();
-   }
-   previousTime=now;
-   requestAnimationFrame(animate);
-  };
+  const animate=now=>{if(previousTime&&activePointer===null){rotationY+=(Math.min(now-previousTime,50))*0.006;draw()}previousTime=now;requestAnimationFrame(animate)};
   requestAnimationFrame(animate);
  }
-
 }
 initParcelInteraction();
